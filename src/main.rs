@@ -4,10 +4,12 @@ mod audio;
 mod audio_policy;
 mod audio_rules;
 mod auto_quality;
+mod console;
 mod jam;
 mod open_url;
 mod publisher;
 mod room;
+mod server;
 mod viewers;
 #[cfg(target_os = "windows")]
 mod windows_audio;
@@ -15,31 +17,16 @@ mod capture;
 mod stream;
 
 use anyhow::{Context, Result};
-use axum::extract::ws::WebSocketUpgrade;
-use axum::extract::{ConnectInfo, Query, State};
-use axum::http::{HeaderMap, StatusCode, header};
-use axum::response::{Html, IntoResponse, Response};
-use axum::routing::get;
 use clap::Parser;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use rand::Rng;
-use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::AtomicU32;
 use stream::Streamer;
 
-/// Tamanho máximo de uma mensagem de WebSocket: sem limite, qualquer um com o
-/// link poderia encher a memória de quem transmite.
-const BROWSER_MESSAGE_MAX: usize = 256 * 1024;
-const PRESENTER_MESSAGE_MAX: usize = 8 * 1024 * 1024;
-/// A página de quem assiste (transmissão normal e jam são a mesma página).
-const PAGE: &str = include_str!("../web/index.html");
-const COMMON_JS: &str = include_str!("../web/common.js");
-const FAVICON_SVG: &str = include_str!("../assets/telinha.svg");
-const FAVICON_ICO: &[u8] = include_bytes!("../assets/telinha.ico");
 /// Tempo para a página se apresentar (nome, aparelho) antes de receber vídeo.
 pub(crate) const HELLO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 const STUN_SERVER: &str = "stun://stun.l.google.com:19302";
@@ -162,40 +149,6 @@ struct Args {
     /// no evento @apps; separados por vírgula).
     #[arg(long, value_delimiter = ',')]
     audio_include: Vec<String>,
-}
-
-pub(crate) struct App {
-    streamer: Arc<Streamer>,
-    /// `--max-viewers`, se dado; senão o limite muda com a jam (ver `viewer_limit`).
-    max_viewers: Option<usize>,
-    /// Chave exigida em `?k=` (falta só escutando apenas em 127.0.0.1).
-    key: Option<String>,
-    /// Pelo túnel todo mundo chega de 127.0.0.1; o IP real vem do cabeçalho
-    /// CF-Connecting-IP, que só é confiável nesse modo.
-    tunnel: bool,
-    pub(crate) viewers: viewers::Registry,
-    bitrate: AtomicU32,
-    /// Qualidade automática ligada (comando `quality auto`)?
-    auto: std::sync::atomic::AtomicBool,
-    /// Limites do automático para o encoder em uso.
-    limits: auto_quality::Limits,
-    pub(crate) shutdown: tokio::sync::watch::Sender<bool>,
-    /// No anfitrião: a sala da jam (sempre existe) e o id da tela dele nela.
-    pub(crate) room: Option<Arc<room::Room>>,
-    /// Jam liberada? Desligada, o link é uma transmissão normal e ninguém
-    /// entra para compartilhar (comando `jam on|off`).
-    pub(crate) jam_on: tokio::sync::watch::Sender<bool>,
-    /// Link da transmissão e o da página do próprio anfitrião (`?local=`).
-    link: String,
-    watch_link: String,
-    local_presenter: Option<u64>,
-    /// Jam, em quem entrou com `--join`.
-    pub(crate) uplink: Option<Arc<jam::Uplink>>,
-    #[cfg(target_os = "windows")]
-    capture_api: String,
-    /// Sessão do portal da tela em uso (trocada pelo comando `screen`).
-    #[cfg(target_os = "linux")]
-    capture: std::sync::Mutex<Option<capture::portal::Capture>>,
 }
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
@@ -325,13 +278,13 @@ async fn main() -> Result<()> {
     let name = args.name.clone().unwrap_or_else(jam::default_name);
     let publisher = Arc::new(publisher::Publisher::new(streamer.clone()));
     // Quem transmite sempre tem a sala: a jam pode ser ligada a qualquer momento.
-    let room = joining.is_none().then(|| Arc::new(room::Room::new(args.max_presenters, viewer_limit(args.max_viewers, args.jam))));
+    let room = joining.is_none().then(|| Arc::new(room::Room::new(args.max_presenters, server::viewer_limit(args.max_viewers, args.jam))));
     if let Some(room) = &room {
         room.set_approve(args.jam_approve);
         room.set_active(args.jam);
     }
     let watch_link = jam::with_param(&link, "local", &client);
-    let app = Arc::new(App {
+    let app = Arc::new(server::App {
         streamer,
         max_viewers: args.max_viewers,
         key,
@@ -383,8 +336,8 @@ async fn main() -> Result<()> {
     }
     app.viewers.emit_viewers();
     app.viewers.emit_blocked();
-    spawn_auto_quality(app.clone());
-    spawn_console(app.clone(), tokio::runtime::Handle::current());
+    auto_quality::spawn_auto_quality(app.clone());
+    console::spawn_console(app.clone(), tokio::runtime::Handle::current());
 
     if let Some(join) = joining {
         println!("Entrando na jam…");
@@ -407,15 +360,7 @@ async fn main() -> Result<()> {
         std::process::exit(code);
     }
 
-    // A mesma rota serve a transmissão normal ou a jam, conforme `jam_on`.
-    let router = axum::Router::new()
-        .route("/", get(page))
-        .route("/ws", get(ws_handler))
-        .route("/pub", get(jam_presenter_ws))
-        .route("/common.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], COMMON_JS) }))
-        .route("/favicon.svg", get(|| async { ([(header::CONTENT_TYPE, "image/svg+xml")], FAVICON_SVG) }))
-        .route("/favicon.ico", get(|| async { ([(header::CONTENT_TYPE, "image/x-icon")], FAVICON_ICO) }))
-        .with_state(app.clone());
+    let router = server::router(app.clone());
 
     let shutdown_app = app.clone();
     let mut shutdown_rx = app.shutdown.subscribe();
@@ -535,85 +480,6 @@ async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
-fn authorized(app: &App, query: &HashMap<String, String>) -> bool {
-    app.key.as_ref().is_none_or(|key| query.get("k").is_some_and(|k| key_matches(key, k)))
-}
-
-/// A chave só tem letras e números: o que vier a mais é sujeira de copiar e
-/// colar (a aspa do comando `telinha --join "…"`, um ponto final, um `>`),
-/// e não deve virar "página não encontrada".
-fn key_matches(key: &str, given: &str) -> bool {
-    given.chars().filter(char::is_ascii_alphanumeric).eq(key.chars())
-}
-
-async fn page(Query(query): Query<HashMap<String, String>>, State(app): State<Arc<App>>) -> Response {
-    if !authorized(&app, &query) {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    ([(header::CACHE_CONTROL, "no-store")], Html(PAGE)).into_response()
-}
-
-/// Quantos navegadores cabem: `--max-viewers`, ou 4 numa transmissão normal
-/// (cada um recebe a qualidade cheia do seu upload) e 12 na jam (a grade usa
-/// miniaturas).
-fn viewer_limit(explicit: Option<usize>, jam: bool) -> usize {
-    explicit.unwrap_or(if jam { 12 } else { 4 })
-}
-
-impl App {
-    /// `jam on|off`: com a jam desligada, o link volta a ser uma transmissão
-    /// normal; quem entrou para compartilhar sai, e as páginas abertas
-    /// recarregam na outra versão.
-    pub(crate) fn set_jam(&self, on: bool) {
-        if self.jam_on.send_replace(on) == on {
-            return;
-        }
-        if let Some(room) = &self.room {
-            room.set_max_members(viewer_limit(self.max_viewers, on));
-            room.set_active(on);
-        }
-        if on {
-            println!("Jam liberada: quem assiste pode compartilhar a tela também (`telinha --join {}`)", self.link);
-            println!(
-                "@jam {}",
-                serde_json::json!({ "role": "host", "id": self.local_presenter, "link": self.link, "watch": self.watch_link, "toggled": true })
-            );
-        } else {
-            println!("Jam desligada: o link voltou a ser só a sua tela");
-            println!("@jam-off {{}}");
-        }
-    }
-}
-
-/// IP de quem conecta: pelo túnel todo mundo chega de 127.0.0.1, e o real vem
-/// do cabeçalho CF-Connecting-IP (só confiável nesse modo).
-fn client_ip(app: &App, peer: SocketAddr, headers: &HeaderMap) -> String {
-    let ip = if app.tunnel {
-        headers.get("cf-connecting-ip").and_then(|v| v.to_str().ok()).unwrap_or_default().trim().to_string()
-    } else {
-        peer.ip().to_string()
-    };
-    viewers::useful_ip(&ip)
-}
-
-async fn jam_presenter_ws(
-    ws: WebSocketUpgrade,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    Query(query): Query<HashMap<String, String>>,
-    State(app): State<Arc<App>>,
-) -> Response {
-    if !authorized(&app, &query) {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    let ip = client_ip(&app, peer, &headers);
-    // Quadros do relé passam por aqui: um quadro-chave grande cabe com folga.
-    ws.max_message_size(PRESENTER_MESSAGE_MAX)
-        .max_frame_size(PRESENTER_MESSAGE_MAX)
-        .on_upgrade(move |socket| jam::handle_presenter(socket, ip, app))
-        .into_response()
-}
-
 fn watch_bus(pipeline: &gst::Pipeline) {
     let bus = pipeline.bus().unwrap();
     std::thread::spawn(move || {
@@ -633,292 +499,4 @@ fn watch_bus(pipeline: &gst::Pipeline) {
             }
         }
     });
-}
-
-/// Comandos pelo stdin (terminal, card do Caelestia ou app do Windows):
-///   q · k · s · b <kbps> · quality <kbps> <fps> · kick <id> · block <id>
-///   unblock <chave> · screen [monitor] · app on|off <nome>
-///   jam on|off · share on|off · stop-share <id> · lock on|off
-fn spawn_console(app: Arc<App>, rt: tokio::runtime::Handle) {
-    if app.uplink.is_some() {
-        println!("Comandos: quality · share on|off · screen · s · q (sair)");
-    } else {
-        println!("Comandos: quality <kbps> <fps> · kick/block <id> · jam on|off · approve on|off · accept/deny <id> · stop-share <id> · lock on|off · screen · s · q (sair)");
-    }
-    std::thread::spawn(move || {
-        // Fechar sessões da jam agenda tarefas no tokio.
-        let _rt = rt.enter();
-        for line in std::io::stdin().lines().map_while(Result::ok) {
-            let line = line.trim();
-            let (cmd, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
-            let rest = rest.trim();
-            let num = |s: &str| s.parse::<u64>().ok();
-            match cmd {
-                "q" => { app.shutdown.send_replace(true); break; }
-                "k" => app.streamer.request_keyframe(),
-                "stats" => {
-                    for stats in app.streamer.viewer_stats() {
-                        for (_, value) in stats.iter() {
-                            if let Ok(s) = value.get::<gst::Structure>() {
-                                println!("{s}");
-                            }
-                        }
-                    }
-                }
-                "s" => println!(
-                    "{} espectador(es) · {} kbps · até {} fps",
-                    app.streamer.viewer_count(),
-                    app.bitrate.load(Ordering::Relaxed),
-                    app.streamer.max_fps()
-                ),
-                "quality" if rest == "auto" => {
-                    app.auto.store(true, Ordering::Relaxed);
-                    println!("qualidade → automática");
-                }
-                "b" | "quality" => {
-                    let mut parts = rest.split_whitespace().map(num);
-                    let kbps = parts.next().flatten().map(|v| v as u32);
-                    let fps = parts.next().flatten().map(|v| v as u32).unwrap_or(app.streamer.max_fps());
-                    match kbps {
-                        Some(kbps) if (500..=100_000).contains(&kbps) && (1..=240).contains(&fps) => {
-                            app.auto.store(false, Ordering::Relaxed);
-                            app.bitrate.store(kbps, Ordering::Relaxed);
-                            app.streamer.set_quality(kbps, fps);
-                            emit_quality(false, kbps, fps, "escolhida");
-                            println!("qualidade → {kbps} kbps · até {fps} fps");
-                        }
-                        _ => println!("uso: quality auto | quality <kbps 500-100000> <fps 1-240>"),
-                    }
-                }
-                "kick" | "block" => match num(rest) {
-                    Some(id) => {
-                        let name = app.viewers.name(id).unwrap_or_default();
-                        let done = if cmd == "kick" { app.viewers.kick(id) } else { app.viewers.block(id) };
-                        if done {
-                            println!("{} #{id} {name}", if cmd == "kick" { "expulso" } else { "bloqueado" });
-                        } else {
-                            println!("espectador #{id} não encontrado");
-                        }
-                    }
-                    None => println!("uso: {cmd} <id>"),
-                },
-                "unblock" => {
-                    if !app.viewers.unblock(rest) {
-                        println!("bloqueio {rest} não encontrado");
-                    }
-                }
-                "app" => match rest.split_once(char::is_whitespace) {
-                    Some(("on", name)) | Some(("off", name)) if !name.trim().is_empty() => {
-                        let on = rest.starts_with("on");
-                        audio_rules::set(name.trim(), on);
-                        println!("som: {} {}", if on { "+" } else { "-" }, name.trim());
-                    }
-                    _ => println!("uso: app on|off <nome>"),
-                },
-                "screen" => switch_screen(&app, &rt, rest),
-                "share" if rest == "on" || rest == "off" => {
-                    let on = rest == "on";
-                    if let Some(uplink) = &app.uplink {
-                        uplink.set_sharing(on);
-                    } else if let (Some(room), Some(id)) = (&app.room, app.local_presenter) {
-                        room.set_sharing(id, on);
-                        println!("@share {rest}");
-                    } else {
-                        println!("share só vale numa jam");
-                    }
-                }
-                "stop-share" => match (&app.room, num(rest)) {
-                    (Some(room), Some(id)) => {
-                        let name = room.presenter_name(id).unwrap_or_default();
-                        if room.stop_share(id) {
-                            println!("compartilhamento parado: #{id} {name}");
-                        } else {
-                            println!("tela #{id} não encontrada");
-                        }
-                    }
-                    _ => println!("uso (anfitrião da jam): stop-share <id>"),
-                },
-                "jam" if app.room.is_some() && (rest == "on" || rest == "off") => app.set_jam(rest == "on"),
-                "approve" if app.room.is_some() && (rest == "on" || rest == "off") => {
-                    app.room.as_ref().unwrap().set_approve(rest == "on");
-                    println!("jam: {}", if rest == "on" { "cada tela nova espera você aceitar" } else { "quem entrar compartilha na hora" });
-                }
-                "accept" | "deny" => match (&app.room, num(rest)) {
-                    (Some(room), Some(id)) => {
-                        let name = room.request_name(id).unwrap_or_default();
-                        if room.decide(id, cmd == "accept") {
-                            println!("{} #{id} {name}", if cmd == "accept" { "tela aceita:" } else { "tela recusada:" });
-                        } else {
-                            println!("pedido #{id} não encontrado");
-                        }
-                    }
-                    _ => println!("uso (anfitrião da jam): {cmd} <id>"),
-                },
-                "lock" if app.room.is_some() && (rest == "on" || rest == "off") => {
-                    app.room.as_ref().unwrap().set_locked(rest == "on");
-                    println!("jam {}", if rest == "on" { "trancada: ninguém novo entra" } else { "aberta" });
-                }
-                "" => {}
-                _ => println!("comandos: b · quality · kick · block · unblock · screen · app · jam · approve · accept · deny · share · stop-share · lock · s · q"),
-            }
-        }
-    });
-}
-
-/// `@quality {...}`: qualidade em uso e, no automático, o motivo da escolha.
-fn emit_quality(auto: bool, kbps: u32, fps: u32, reason: &str) {
-    println!("@quality {}", serde_json::json!({ "auto": auto, "kbps": kbps, "fps": fps, "reason": reason }));
-}
-
-/// Laço da qualidade automática: a cada 2 s mede a rede dos espectadores e o
-/// uso de CPU e deixa o `auto_quality::Controller` decidir.
-fn spawn_auto_quality(app: Arc<App>) {
-    tokio::spawn(async move {
-        let mut controller: Option<auto_quality::Controller> = None;
-        // Contadores do intervalo anterior por espectador (ssrc): pacotes e NACKs.
-        let mut previous: HashMap<u32, (u64, u32)> = HashMap::new();
-        let mut tunnel_last = app.streamer.tunnel_counters();
-        let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1) as f64;
-        let mut last_cpu = (auto_quality::process_cpu_seconds(), std::time::Instant::now());
-        let mut ticker = tokio::time::interval(auto_quality::TICK);
-        loop {
-            ticker.tick().await;
-            let cpu_now = (auto_quality::process_cpu_seconds(), std::time::Instant::now());
-            let cpu = (cpu_now.0 - last_cpu.0) / cpu_now.1.duration_since(last_cpu.1).as_secs_f64().max(0.1) / cores;
-            last_cpu = cpu_now;
-            if !app.auto.load(Ordering::Relaxed) {
-                controller = None;
-                continue;
-            }
-            let controller = controller.get_or_insert_with(|| {
-                let c = auto_quality::Controller::new(app.limits);
-                let d = c.current();
-                app.bitrate.store(d.kbps, Ordering::Relaxed);
-                app.streamer.set_quality(d.kbps, d.fps);
-                emit_quality(true, d.kbps, d.fps, "começando pelo padrão do encoder");
-                c
-            });
-            let streamer_app = app.clone();
-            let network = tokio::task::spawn_blocking(move || streamer_app.streamer.viewer_network()).await.unwrap_or_default();
-            let mut sample = auto_quality::Sample { cpu, has_viewers: !network.is_empty(), ..Default::default() };
-            let mut seen = HashMap::new();
-            for (ssrc, loss, jitter, packets, nacks) in network {
-                // Pedidos de retransmissão no intervalo também contam como perda.
-                let (p0, n0) = previous.get(&ssrc).copied().unwrap_or((packets, nacks));
-                let sent = packets.saturating_sub(p0);
-                let nack_ratio = if sent > 0 { nacks.saturating_sub(n0) as f64 / sent as f64 } else { 0.0 };
-                sample.loss = sample.loss.max(loss).max(nack_ratio);
-                sample.jitter = sample.jitter.max(jitter);
-                seen.insert(ssrc, (packets, nacks));
-            }
-            previous = seen;
-            // Espectadores pelo túnel não mandam relatórios RTCP: a proporção de
-            // quadros descartados por fila cheia faz o papel da perda.
-            let (sent, dropped) = app.streamer.tunnel_counters();
-            let (ds, dd) = (sent.saturating_sub(tunnel_last.0), dropped.saturating_sub(tunnel_last.1));
-            tunnel_last = (sent, dropped);
-            if app.streamer.tunnel_viewer_count() > 0 {
-                sample.has_viewers = true;
-                if ds + dd > 0 {
-                    sample.loss = sample.loss.max(dd as f64 / (ds + dd) as f64);
-                }
-            }
-            if let Some(d) = controller.step(sample) {
-                app.bitrate.store(d.kbps, Ordering::Relaxed);
-                app.streamer.set_quality(d.kbps, d.fps);
-                emit_quality(true, d.kbps, d.fps, d.reason);
-                println!("qualidade automática → {} kbps · até {} fps ({})", d.kbps, d.fps, d.reason);
-            }
-        }
-    });
-}
-
-/// Linux: abre o seletor do portal de novo e passa a capturar o que for
-/// escolhido. Quem está assistindo continua conectado.
-#[cfg(target_os = "linux")]
-fn switch_screen(app: &Arc<App>, rt: &tokio::runtime::Handle, _arg: &str) {
-    let app = app.clone();
-    rt.spawn(async move {
-        println!("@screen choosing");
-        let cap = match capture::portal::open(true).await {
-            Ok(cap) => cap,
-            Err(e) => {
-                println!("@screen cancelled");
-                eprintln!("aviso: a tela não foi trocada: {e:#}");
-                return;
-            }
-        };
-        let (fd, node, size) = (cap.fd, cap.node, cap.size);
-        let result = app.streamer.replace_screen(|screen| {
-            screen.set_property("fd", fd);
-            screen.set_property("path", node.to_string());
-        });
-        match result {
-            Ok(()) => {
-                // A sessão anterior do portal só fecha depois da troca.
-                *app.capture.lock().unwrap() = Some(cap);
-                if let Some((w, h)) = size {
-                    println!("Capturando {w}x{h}");
-                }
-                println!("@screen switched");
-            }
-            Err(e) => {
-                println!("@screen cancelled");
-                eprintln!("aviso: a tela não foi trocada: {e:#}");
-            }
-        }
-    });
-}
-
-/// Windows: `screen <monitor-handle>` passa a capturar outro monitor.
-#[cfg(target_os = "windows")]
-fn switch_screen(app: &Arc<App>, _rt: &tokio::runtime::Handle, arg: &str) {
-    let Ok(handle) = arg.parse::<u64>() else {
-        println!("uso: screen <monitor-handle>");
-        return;
-    };
-    // Cada monitor pode estar ou não em HDR: a API de captura é escolhida de novo.
-    let api = capture::capture_api(&app.capture_api, Some(handle), 0);
-    match app.streamer.replace_screen(|screen| {
-        screen.set_property("monitor-handle", handle);
-        screen.set_property_from_str("capture-api", api);
-    }) {
-        Ok(()) => println!("@screen switched"),
-        Err(e) => {
-            println!("@screen cancelled");
-            eprintln!("aviso: o monitor não foi trocado: {e:#}");
-        }
-    }
-}
-
-async fn ws_handler(
-    ws: WebSocketUpgrade,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    Query(query): Query<HashMap<String, String>>,
-    State(app): State<Arc<App>>,
-) -> Response {
-    if !authorized(&app, &query) {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    let ip = client_ip(&app, peer, &headers);
-    // O navegador só manda sinalização (SDP, ICE, diagnósticos): pouca coisa.
-    let ws = ws.max_message_size(BROWSER_MESSAGE_MAX).max_frame_size(BROWSER_MESSAGE_MAX);
-    let local = query.get("local").cloned().unwrap_or_default();
-    ws.on_upgrade(move |socket| jam::handle_member(socket, ip, local, app)).into_response()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::key_matches;
-
-    #[test]
-    fn key_survives_copy_and_paste_junk() {
-        assert!(key_matches("WYsXv6597ADzL4WWJZT3", "WYsXv6597ADzL4WWJZT3"));
-        assert!(key_matches("WYsXv6597ADzL4WWJZT3", "WYsXv6597ADzL4WWJZT3\""));
-        assert!(key_matches("WYsXv6597ADzL4WWJZT3", "WYsXv6597ADzL4WWJZT3>."));
-        assert!(!key_matches("WYsXv6597ADzL4WWJZT3", "WYsXv6597ADzL4WWJZT"));
-        assert!(!key_matches("WYsXv6597ADzL4WWJZT3", "WYsXv6597ADzL4WWJZT3x"));
-        assert!(!key_matches("WYsXv6597ADzL4WWJZT3", ""));
-    }
 }

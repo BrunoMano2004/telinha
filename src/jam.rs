@@ -13,7 +13,8 @@ use crate::publisher::Publisher;
 use crate::room::{self, Link, PresenterInfo};
 use crate::stream::Layer;
 use crate::viewers;
-use crate::{App, HELLO_TIMEOUT, WS_DEAD_AFTER, WS_PING_INTERVAL};
+use crate::server::App;
+use crate::{HELLO_TIMEOUT, WS_DEAD_AFTER, WS_PING_INTERVAL};
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
@@ -137,6 +138,38 @@ pub fn parse_join_url(url: &str) -> anyhow::Result<(String, Option<String>)> {
     Ok((link, viewer.filter(|v| valid_client(v))))
 }
 
+/// Envio por um WebSocket do servidor: textos da fila, quadros do relé (se
+/// houver) e um ping periódico. Depois da negociação a conexão fica muda, e o
+/// proxy do túnel da Cloudflare (e NATs no caminho) derrubam conexões TCP
+/// ociosas; o ping mantém o caminho vivo, e o pong prova que o outro lado
+/// segue lá. Termina quando a fila de textos fecha ou o envio falha.
+fn spawn_sender(
+    mut sink: futures_util::stream::SplitSink<WebSocket, Message>,
+    mut rx: mpsc::UnboundedReceiver<String>,
+    mut media: Option<mpsc::Receiver<Vec<u8>>>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ping = tokio::time::interval(WS_PING_INTERVAL);
+        loop {
+            let msg = tokio::select! {
+                text = rx.recv() => match text {
+                    Some(text) => Message::Text(text.into()),
+                    None => break,
+                },
+                frame = async { media.as_mut().unwrap().recv().await }, if media.is_some() => match frame {
+                    Some(data) => Message::Binary(data.into()),
+                    None => { media = None; continue; }
+                },
+                _ = ping.tick() => Message::Ping(Default::default()),
+            };
+            if sink.send(msg).await.is_err() {
+                break;
+            }
+        }
+        let _ = sink.close().await;
+    })
+}
+
 // --- Anfitrião: navegadores -------------------------------------------------------
 
 #[derive(Deserialize)]
@@ -191,8 +224,8 @@ pub async fn handle_member(socket: WebSocket, ip: String, local: String, app: Ar
     }
 
     let id = room.next_id();
-    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-    let (media_tx, mut media_rx) = mpsc::channel::<Vec<u8>>(MEDIA_QUEUE);
+    let (tx, rx) = mpsc::unbounded_channel::<String>();
+    let (media_tx, media_rx) = mpsc::channel::<Vec<u8>>(MEDIA_QUEUE);
     let info = room::MemberInfo {
         name: hello.name.clone(),
         device: hello.device.clone(),
@@ -207,27 +240,7 @@ pub async fn handle_member(socket: WebSocket, ip: String, local: String, app: Ar
     let mut removal = app.viewers.add(id, hello, ip.clone());
     println!("+ espectador #{id} {label}{}", if ip.is_empty() { String::new() } else { format!(" ({ip})") });
 
-    let mut sender = tokio::spawn(async move {
-        let mut ping = tokio::time::interval(WS_PING_INTERVAL);
-        let mut media_open = true;
-        loop {
-            let msg = tokio::select! {
-                text = rx.recv() => match text {
-                    Some(text) => Message::Text(text.into()),
-                    None => break,
-                },
-                media = media_rx.recv(), if media_open => match media {
-                    Some(data) => Message::Binary(data.into()),
-                    None => { media_open = false; continue; }
-                },
-                _ = ping.tick() => Message::Ping(Default::default()),
-            };
-            if sink.send(msg).await.is_err() {
-                break;
-            }
-        }
-        let _ = sink.close().await;
-    });
+    let mut sender = spawn_sender(sink, rx, Some(media_rx));
 
     let mut shutdown = app.shutdown.subscribe();
     loop {
@@ -403,7 +416,7 @@ pub async fn handle_presenter(socket: WebSocket, ip: String, app: Arc<App>) {
             return;
         }
     }
-    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    let (tx, rx) = mpsc::unbounded_channel::<String>();
     if let Err(text) = room.add_presenter(id, info, Link::Remote(tx.clone()), false) {
         let _ = sink.send(send_now(json!({ "type": "error", "text": text }))).await;
         return;
@@ -416,22 +429,7 @@ pub async fn handle_presenter(socket: WebSocket, ip: String, app: Arc<App>) {
     let _ = tx.send(json!({ "type": "welcome", "id": id }).to_string());
     println!("+ tela #{id} {name} ({os}){}", if ip.is_empty() { String::new() } else { format!(" · {ip}") });
 
-    let mut sender = tokio::spawn(async move {
-        let mut ping = tokio::time::interval(WS_PING_INTERVAL);
-        loop {
-            let msg = tokio::select! {
-                text = rx.recv() => match text {
-                    Some(text) => Message::Text(text.into()),
-                    None => break,
-                },
-                _ = ping.tick() => Message::Ping(Default::default()),
-            };
-            if sink.send(msg).await.is_err() {
-                break;
-            }
-        }
-        let _ = sink.close().await;
-    });
+    let mut sender = spawn_sender(sink, rx, None);
 
     let mut shutdown = app.shutdown.subscribe();
     let mut jam_on = app.jam_on.subscribe();

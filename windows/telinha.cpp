@@ -434,14 +434,66 @@ static void Start(int monitor, int kbps, int fps, bool audio, bool isPublic, boo
     });
     ResumeThread(process.hThread); CloseHandle(process.hThread);
 }
-// Valor de texto de um campo num JSON de uma linha (os links não têm aspas).
+// Texto JSON que começa em `at` (logo depois da aspa de abertura), com os
+// escapes resolvidos (\" \\ \n \uXXXX...). Serve para std::string (UTF-8) e
+// std::wstring. `end` recebe a posição depois da aspa de fechamento.
+template <typename S>
+static S JsonString(const S& json, size_t at, size_t* end = nullptr) {
+    using C = typename S::value_type;
+    S out;
+    while (at < json.size()) {
+        C ch = json[at++];
+        if (ch == C('"')) { if (end) *end = at; return out; }
+        if (ch != C('\\') || at >= json.size()) { out += ch; continue; }
+        C escaped = json[at++];
+        switch (escaped) {
+        case C('n'): out += C('\n'); break;
+        case C('t'): out += C('\t'); break;
+        case C('r'): out += C('\r'); break;
+        case C('b'): out += C('\b'); break;
+        case C('f'): out += C('\f'); break;
+        case C('u'): {
+            unsigned code = 0;
+            for (int i = 0; i < 4 && at < json.size(); ++i, ++at) {
+                C h = json[at];
+                code = code * 16 + (h >= C('0') && h <= C('9') ? h - C('0') : (h | 0x20) - C('a') + 10);
+            }
+            if constexpr (sizeof(C) == 1) {
+                // Fora do ASCII vira UTF-8 (pares substitutos ficam de fora: só nomes e links passam aqui).
+                if (code < 0x80) out += (C)code;
+                else if (code < 0x800) { out += (C)(0xC0 | (code >> 6)); out += (C)(0x80 | (code & 0x3F)); }
+                else { out += (C)(0xE0 | (code >> 12)); out += (C)(0x80 | ((code >> 6) & 0x3F)); out += (C)(0x80 | (code & 0x3F)); }
+            } else out += (C)code;
+            break;
+        }
+        default: out += escaped; // \" \\ \/
+        }
+    }
+    if (end) *end = std::string::npos;
+    return out;
+}
+// Todos os valores de texto de uma chave (o JSON vem do telinha ou do GitHub).
+template <typename S>
+static std::vector<S> JsonStrings(const S& json, const S& key) {
+    std::vector<S> values;
+    S needle = S(1, '"') + key + S(1, '"');
+    for (size_t at = json.find(needle); at != S::npos; at = json.find(needle, at + 1)) {
+        size_t colon = json.find_first_not_of(S(1, ' '), at + needle.size());
+        if (colon == S::npos || json[colon] != ':') continue;
+        size_t quote = json.find_first_not_of(S(1, ' '), colon + 1);
+        if (quote == S::npos || json[quote] != '"') continue;
+        size_t end = 0;
+        S value = JsonString(json, quote + 1, &end);
+        if (end == S::npos) break;
+        values.push_back(value);
+        at = end - 1;
+    }
+    return values;
+}
+// Primeiro valor de texto de um campo (vazio se não houver).
 static std::wstring JsonField(const std::wstring& json, const std::wstring& key) {
-    std::wstring needle = L"\"" + key + L"\":\"";
-    size_t at = json.find(needle);
-    if (at == std::wstring::npos) return L"";
-    at += needle.size();
-    size_t end = json.find(L'"', at);
-    return end == std::wstring::npos ? L"" : json.substr(at, end - at);
+    auto values = JsonStrings(json, key);
+    return values.empty() ? L"" : values[0];
 }
 // Uma linha da saída do telinha: evento "@..." vai para a interface; o resto, para o log.
 static void HandleLine(const std::wstring& line) {
@@ -646,16 +698,8 @@ static bool HttpText(const std::wstring& url, const wchar_t* accept, std::string
         return text.size() < 4 * 1024 * 1024;
     });
 }
-// Valores de uma chave de texto num JSON simples (sem escapes nos valores que usamos).
 static std::vector<std::string> JsonValues(const std::string& json, const std::string& key) {
-    std::vector<std::string> values;
-    std::string needle = "\"" + key + "\":";
-    for (size_t at = json.find(needle); at != std::string::npos; at = json.find(needle, at + 1)) {
-        size_t start = json.find('"', at + needle.size());
-        size_t end = start == std::string::npos ? start : json.find('"', start + 1);
-        if (end != std::string::npos) values.push_back(json.substr(start + 1, end - start - 1));
-    }
-    return values;
+    return JsonStrings(json, key);
 }
 // "v1.2.3" > "1.2.0"? Partes numéricas; um sufixo "-algo" é ignorado.
 static bool Newer(const std::string& candidate, const std::string& current) {
@@ -676,8 +720,8 @@ static void CheckForUpdate() {
     if (tags.empty() || !Newer(tags[0], TELINHA_VERSION)) return;
     Release release;
     release.version = Utf8(tags[0][0] == 'v' ? tags[0].substr(1) : tags[0]);
-    auto pages = JsonValues(json, "html_url");
-    if (!pages.empty()) release.page = Utf8(pages[0]);
+    // A página da release sai da versão (o JSON tem vários "html_url": do autor, dos arquivos...).
+    release.page = L"https://github.com/BrunoMano2004/telinha/releases/tag/" + Utf8(tags[0]);
     for (auto& url : JsonValues(json, "browser_download_url")) {
         auto ends = [&](const char* suffix) {
             std::string s = suffix;

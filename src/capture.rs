@@ -49,17 +49,21 @@ pub fn pick_encoder(forced: Option<&str>) -> Result<String> {
     }
     ENCODERS
         .iter()
-        .find(|name| {
-            if gst::ElementFactory::find(name).is_none() { return false; }
-            #[cfg(target_os = "windows")]
-            if let Err(err) = probe_windows_encoder(name) {
-                eprintln!("encoder {name} indisponível: {err:#}; tentando o próximo");
-                return false;
-            }
-            true
-        })
+        .find(|name| gst::ElementFactory::find(name).is_some() && encoder_works(name))
         .map(|s| s.to_string())
         .ok_or_else(|| anyhow::anyhow!("nenhum encoder H.264 encontrado (instale os plugins do GStreamer)"))
+}
+
+/// O encoder roda nesta máquina? No Windows o plugin pode existir sem a placa
+/// (ou o driver) que ele precisa, então ele é testado de verdade.
+fn encoder_works(name: &str) -> bool {
+    #[cfg(target_os = "windows")]
+    if let Err(err) = probe_windows_encoder(name) {
+        eprintln!("encoder {name} indisponível: {err:#}; tentando o próximo");
+        return false;
+    }
+    let _ = name;
+    true
 }
 
 #[cfg(target_os = "windows")]

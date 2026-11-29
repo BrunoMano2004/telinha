@@ -78,18 +78,24 @@ struct AppEntry<'a> {
     name: &'a str,
     on: bool,
     voice: bool,
+    /// Ligado, mas sem som: no Windows, capturá-lo levaria junto um app
+    /// desligado que ele abriu (ex.: o Discord aberto pelo Chrome).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    held: bool,
 }
 
 /// Publica `@apps` (só quando a lista muda): apps tocando som agora.
-/// `apps`: (nome mostrado, entra?, é chamada?).
-pub fn report(apps: impl IntoIterator<Item = (String, bool, bool)>) {
-    let mut merged: BTreeMap<String, (bool, bool)> = BTreeMap::new();
-    for (name, on, voice) in apps {
-        let entry = merged.entry(name).or_insert((false, false));
+/// `apps`: (nome mostrado, entra?, é chamada?, preso?).
+pub fn report(apps: impl IntoIterator<Item = (String, bool, bool, bool)>) {
+    let mut merged: BTreeMap<String, (bool, bool, bool)> = BTreeMap::new();
+    for (name, on, voice, held) in apps {
+        let entry = merged.entry(name).or_insert((false, false, false));
         entry.0 |= on;
         entry.1 |= voice;
+        entry.2 |= held;
     }
-    let list: Vec<_> = merged.iter().map(|(name, &(on, voice))| AppEntry { name, on, voice }).collect();
+    let list: Vec<_> =
+        merged.iter().map(|(name, &(on, voice, held))| AppEntry { name, on, voice, held }).collect();
     let json = serde_json::to_string(&list).unwrap_or_default();
     let mut r = rules().lock().unwrap();
     if r.last_report != json {

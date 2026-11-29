@@ -276,7 +276,7 @@ impl Router {
                 }
             }
         }
-        audio_rules::report(verdicts.into_iter().map(|(ok, voice, name)| (name, ok, voice)));
+        audio_rules::report(verdicts.into_iter().map(|(ok, voice, name)| (name, ok, voice, false)));
         for link in unwanted {
             let _ = Command::new("pw-link").args(["-d", &link.to_string()]).stderr(Stdio::null()).status();
         }

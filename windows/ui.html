@@ -521,7 +521,7 @@ function empty(iconId, title, text) {
 }
 function appList() {
   const map = new Map();
-  for (const a of state.liveApps) map.set(a.name.toLowerCase(), { name: a.name, voice: a.voice, live: true });
+  for (const a of state.liveApps) map.set(a.name.toLowerCase(), { name: a.name, voice: a.voice, held: a.held, live: true });
   for (const k of Object.keys(state.choices)) if (!map.has(k)) map.set(k, { name: k, voice: isVoice(k), live: false });
   return [...map.values()].sort((a, b) => a.name.localeCompare(b.name));
 }
@@ -666,7 +666,8 @@ function render() {
       const choice = state.choices[a.name.toLowerCase()];
       const on = choice === undefined ? !a.voice : choice;
       return `<div class="app-row"><div class="app-icon">${icon('app')}</div>
-        <div class="name">${esc(a.name)}${a.voice ? '<span class="tag">Chamada</span>' : ''}</div>
+        <div class="name">${esc(a.name)}${a.voice ? '<span class="tag">Chamada</span>' : ''}${on && a.held
+          ? '<span class="tag" title="Ele abriu um app desligado (ex.: o Discord), e o Windows não deixa capturar um sem o outro. Feche os dois e abra cada um pelo menu Iniciar.">Sem som</span>' : ''}</div>
         <label class="switch"><input type="checkbox" data-app="${i}" ${on ? 'checked' : ''} aria-label="${esc(a.name)}"><span></span></label></div>`;
     }).join('')
     : empty('sound', 'Nenhum app tocando som', 'Os apps aparecem aqui assim que tocarem algo.');

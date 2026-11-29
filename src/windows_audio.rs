@@ -9,9 +9,12 @@ fn display_name(process: &str) -> &str {
     if lower.ends_with(".exe") { &process[..process.len() - 4] } else { process }
 }
 
-/// (entra?, é chamada?) para um processo, pelo nome com e sem ".exe".
-fn verdict(process: &str) -> (bool, bool) {
-    audio_rules::verdict(&[process, display_name(process)], false)
+/// (entra?, é chamada?) para um app, pelos nomes dos processos dele com e
+/// sem ".exe". O principal (o nome mostrado) vem primeiro: a escolha feita
+/// na interface vale sobre a de um processo filho.
+fn verdict(processes: &[&str]) -> (bool, bool) {
+    let names: Vec<&str> = processes.iter().rev().flat_map(|p| [*p, display_name(p)]).collect();
+    audio_rules::verdict(&names, false)
 }
 use anyhow::{Context, Result, bail};
 use gstreamer as gst;
@@ -111,25 +114,25 @@ pub fn start(pipeline: &gst::Pipeline) -> Result<AudioRoute> {
                 let _ = ready.send(Ok(()));
                 let mut branches: HashMap<u32, Branch> = HashMap::new();
                 let mut warned = false;
+                let dirs = ImageDirs::default();
                 loop {
                     if pipeline.current_state() == gst::State::Playing {
                         let snapshot = processes().and_then(|processes| {
+                            dirs.forget_gone(&processes);
                             let sessions = unsafe { playback_sessions(&enumerator) }?;
+                            let selection = audio_policy::select(
+                                &sessions,
+                                &processes,
+                                std::process::id(),
+                                verdict,
+                                |pid| dirs.get(pid, &processes),
+                            );
+                            // Apps tocando som agora, para as interfaces.
+                            audio_rules::report(selection.apps.into_iter().map(|app| {
+                                (display_name(&app.name).to_string(), app.on, app.voice, app.held)
+                            }));
                             Ok((
-                                {
-                                    // Apps tocando som agora, para as interfaces.
-                                    audio_rules::report(sessions.iter().filter_map(|pid| {
-                                        let name = &processes.get(pid)?.name;
-                                        let (on, voice) = verdict(name);
-                                        Some((display_name(name).to_string(), on, voice))
-                                    }));
-                                    audio_policy::select(
-                                        &sessions,
-                                        &processes,
-                                        |name| !verdict(name).0,
-                                        std::process::id(),
-                                    )
-                                },
+                                selection.capture,
                                 processes,
                             ))
                         });
@@ -262,6 +265,44 @@ fn remove_branch(pipeline: &gst::Pipeline, mixer: &gst::Element, branch: Branch)
     }
     mixer.release_request_pad(&branch.pad);
     let _ = pipeline.remove(&branch.bin);
+}
+
+/// Pasta do executável de cada processo, consultada só quando a política
+/// precisa (processos ligados a uma chamada) e guardada enquanto ele existir.
+#[derive(Default)]
+struct ImageDirs(std::cell::RefCell<HashMap<u32, (String, Option<String>)>>);
+
+impl ImageDirs {
+    fn get(&self, pid: u32, processes: &HashMap<u32, Process>) -> Option<String> {
+        let name = &processes.get(&pid)?.name;
+        let mut cache = self.0.borrow_mut();
+        if let Some((cached, dir)) = cache.get(&pid) {
+            if cached == name {
+                return dir.clone();
+            }
+        }
+        let dir = image_dir(pid);
+        cache.insert(pid, (name.clone(), dir.clone()));
+        dir
+    }
+
+    fn forget_gone(&self, processes: &HashMap<u32, Process>) {
+        self.0.borrow_mut().retain(|pid, _| processes.contains_key(pid));
+    }
+}
+
+fn image_dir(pid: u32) -> Option<String> {
+    use windows::Win32::System::Threading::*;
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut len);
+        let _ = CloseHandle(handle);
+        ok.ok()?;
+        let path = String::from_utf16_lossy(&buf[..len as usize]);
+        Some(path[..path.rfind('\\')?].to_string())
+    }
 }
 
 fn processes() -> Result<HashMap<u32, Process>> {

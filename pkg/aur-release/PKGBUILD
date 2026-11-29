@@ -1,0 +1,62 @@
+# Versão estável (a das releases). A versão que segue a branch principal é a
+# telinha-git (pkg/aur). Ao publicar uma release: pkgver, pkgrel=1 e updpkgsums.
+# Maintainer: BrunoMano2004 <https://github.com/BrunoMano2004>
+pkgname=telinha
+pkgver=0.6.0
+pkgrel=1
+pkgdesc="Compartilhamento de tela leve e de baixa latência pelo navegador (WebRTC + encoder de hardware), com card para o Caelestia"
+arch=('x86_64')
+url="https://github.com/BrunoMano2004/telinha"
+license=('MIT')
+depends=(
+    'glib2' 'gstreamer' 'gst-plugins-base' 'gst-plugins-base-libs'
+    'gst-plugins-good' 'gst-plugins-bad' 'gst-plugins-bad-libs'
+    'gst-plugin-pipewire' 'libnice' 'pipewire' 'pipewire-pulse'
+    'xdg-desktop-portal' 'cloudflared'
+)
+makedepends=('cargo')
+optdepends=(
+    'caelestia-shell: card "Screen share" no painel de utilidades (rode telinha-caelestia)'
+    'gst-plugin-va: encoder H.264 por hardware em GPUs Intel/AMD'
+    'gst-plugins-ugly: encoder x264 (fallback sem encoder de hardware)'
+    'tailscale: link privado dentro da tailnet (telinha sem --tunnel)'
+)
+conflicts=('telinha-git')
+install=telinha.install
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('3276ed6f4072e0cd12c242d92248484ca34e1e2ce63cfd9915aa2a02872a5431')
+
+prepare() {
+    cd "$pkgname-$pkgver"
+    export RUSTUP_TOOLCHAIN=stable
+    cargo fetch --locked --target "$(rustc --print host-tuple)"
+}
+
+build() {
+    cd "$pkgname-$pkgver"
+    export RUSTUP_TOOLCHAIN=stable
+    export CARGO_TARGET_DIR=target
+    cargo build --frozen --release
+}
+
+package() {
+    cd "$pkgname-$pkgver"
+    install -Dm755 target/release/telinha "$pkgdir/usr/bin/telinha"
+
+    # Card do Caelestia: os arquivos ficam no sistema e o telinha-caelestia
+    # aplica numa cópia do shell em ~/.config (pacotes não mexem na home).
+    local share="$pkgdir/usr/share/telinha/caelestia"
+    install -Dm755 caelestia/install.sh "$share/install.sh"
+    install -Dm644 caelestia/services/Telinha.qml "$share/services/Telinha.qml"
+    install -Dm644 caelestia/modules/utilities/cards/Stream.qml "$share/modules/utilities/cards/Stream.qml"
+    install -Dm644 caelestia/modules/nexus/TelinhaWindow.qml "$share/modules/nexus/TelinhaWindow.qml"
+    install -Dm644 caelestia/modules/nexus/pages/TelinhaPage.qml "$share/modules/nexus/pages/TelinhaPage.qml"
+    install -dm755 "$pkgdir/usr/bin"
+    ln -s /usr/share/telinha/caelestia/install.sh "$pkgdir/usr/bin/telinha-caelestia"
+
+    # Link telinha:// (botão "Compartilhar minha tela" da página da jam).
+    install -Dm644 assets/telinha-url.desktop "$pkgdir/usr/share/applications/telinha-url.desktop"
+
+    install -Dm644 README.md "$pkgdir/usr/share/doc/telinha/README.md"
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

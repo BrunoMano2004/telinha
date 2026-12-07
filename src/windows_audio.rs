@@ -83,7 +83,7 @@ struct Branch {
 pub fn start(pipeline: &gst::Pipeline) -> Result<AudioRoute> {
     let factory = gst::ElementFactory::make("wasapi2src").build()?;
     if factory.find_property("loopback-target-pid").is_none() {
-        bail!("o áudio por aplicativo requer GStreamer 1.22 ou superior e Windows 11");
+        bail!("o áudio por aplicativo requer GStreamer 1.26 ou superior e Windows 10 versão 2004 (build 19041) ou mais novo");
     }
     let mixer = pipeline
         .by_name("appmix")

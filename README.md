@@ -47,9 +47,13 @@ Rode `./install.sh` de novo depois de um `git pull` ou de atualizar o `caelestia
 
 ## Instalação no Windows
 
-O pacote Windows requer **Windows 11 de 64 bits**. O instalador inclui GStreamer,
-encoders e Cloudflared; o usuário não precisa instalar Rust, Visual Studio ou
-configurar o `PATH`. A instalação é por usuário, sem pedir administrador.
+O pacote Windows requer **Windows 10 versão 2004 (build 19041) ou mais novo, ou
+Windows 11**, de 64 bits. O instalador inclui GStreamer, encoders e Cloudflared;
+o usuário não precisa instalar Rust, Visual Studio ou configurar o `PATH`. A instalação é por usuário, sem pedir administrador.
+
+No Windows 10, um monitor em HDR (capturado pela Windows Graphics Capture) fica
+com uma borda amarela enquanto transmite: só o Windows 11 deixa tirá-la. Sem HDR,
+a captura é igual nos dois.
 
 1. Em [Releases](https://github.com/BrunoMano2004/telinha/releases) (também no lado direito da
    página do repositório), abra a versão mais recente e baixe o `Telinha-Setup-…-windows-x64.exe`.
@@ -105,7 +109,7 @@ processo da série 1.28.0–1.28.8. Para usar um SDK MSVC x64 já extraído, pas
 
 **Validação em hardware:** o build automatizado não valida captura real de monitor,
 drivers NVIDIA/Intel/AMD, áudio por aplicativo ou conexão entre duas redes. Antes
-de distribuir, teste em Windows 11 conforme [windows/TESTING.md](windows/TESTING.md).
+de distribuir, teste em Windows 10 e Windows 11 conforme [windows/TESTING.md](windows/TESTING.md).
 
 ## Uso
 
@@ -305,7 +309,7 @@ No painel do Tailscale, em **Machines**, abra o menu da sua máquina, escolha
 **Linux (Wayland):** GStreamer ≥ 1.22 com `gst-plugins-bad` (webrtcbin e nvcodec),
 `gst-plugin-pipewire` e o `xdg-desktop-portal` do seu compositor.
 
-**Windows 11:** use o instalador acima. Para desenvolvimento, use o GStreamer
+**Windows 10 (2004+) e 11:** use o instalador acima. Para desenvolvimento, use o GStreamer
 MSVC x64 (*runtime* e *development*), com o `bin` no `PATH`, e rode
 `cargo build --release`. A captura usa `d3d11screencapturesrc` e o encoder
 `nvd3d11h264enc`, `qsvh264enc`, `amfh264enc` ou `mfh264enc`.

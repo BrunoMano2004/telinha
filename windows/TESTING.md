@@ -1,7 +1,9 @@
-# Validação do pacote em Windows 11 x64
+# Validação do pacote em Windows 10 (2004+) e Windows 11 x64
 
 Faça em uma máquina/VM Windows limpa, sem Rust, Visual Studio, GStreamer ou
 Cloudflared no PATH. Os testes de hardware precisam de uma sessão gráfica real.
+Repita no Windows 10 22H2 (o CI roda em Windows Server 2022, que não é Windows 10):
+som por aplicativo, captura com e sem HDR e a janela do app (barra de título escura).
 
 - Instale usando uma conta sem administrador, em um caminho com espaços/acentos.
   Abra o atalho do menu Iniciar e confirme que não aparece terminal nem falta DLL.
